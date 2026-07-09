@@ -23,6 +23,7 @@ const MODELS = [
   "openai.gpt-oss-20b-1:0",
   "openai.gpt-oss-safeguard-120b",
   "openai.gpt-oss-safeguard-20b",
+  "openai/whisper-large-v3",
   "qwen.qwen3-vl-235b-a22b",
   "stability.stable-fast-upscale-v1:0",
   "stability.stable-image-inpaint-v1:0",
@@ -35,8 +36,8 @@ const MODELS = [
 ];
 
 const imageModels = MODELS.filter(m => m.includes('image') || m.includes('canvas') || m.includes('upscale') || m.includes('outpaint') || m.includes('qwen3-vl') || m.includes('remove-background') || m.includes('nova-reel') || m.includes('FLUX'));
-const audioModels = MODELS.filter(m => m.includes('sonic'));
-const textModels = MODELS.filter(m => !imageModels.includes(m) && !audioModels.includes(m));
+const audioModels = MODELS.filter(m => m.includes('whisper'));
+const textModels = MODELS.filter(m => !imageModels.includes(m) && !audioModels.includes(m) && !m.includes('sonic'));
 
 function App() {
   const [messages, setMessages] = useState([]);
@@ -44,7 +45,11 @@ function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [appMode, setAppMode] = useState('text');
   const [selectedModel, setSelectedModel] = useState(textModels.find(m => m.includes('120b')) || textModels[0] || MODELS[0]);
+  const [selectedAudioResponseModel, setSelectedAudioResponseModel] = useState(textModels.find(m => m.includes('120b')) || textModels[0] || MODELS[0]);
   const [isRecording, setIsRecording] = useState(false);
+  const [isAudioTabRecording, setIsAudioTabRecording] = useState(false);
+  const audioTabRecorderRef = useRef(null);
+  const audioTabChunksRef = useRef([]);
   const messagesEndRef = useRef(null);
   const recognitionRef = useRef(null);
 
@@ -94,6 +99,82 @@ function App() {
     }
   };
 
+  const startAudioTabRecording = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mediaRecorder = new MediaRecorder(stream);
+      audioTabRecorderRef.current = mediaRecorder;
+      audioTabChunksRef.current = [];
+
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data.size > 0) audioTabChunksRef.current.push(e.data);
+      };
+
+      mediaRecorder.onstop = async () => {
+        const audioBlob = new Blob(audioTabChunksRef.current, { type: 'audio/webm' });
+        await handleAudioTabTranscribe(audioBlob);
+        stream.getTracks().forEach(track => track.stop());
+      };
+
+      mediaRecorder.start();
+      setIsAudioTabRecording(true);
+    } catch (error) {
+      console.error("Microphone access denied:", error);
+      alert("Please allow microphone access to use speech-to-text.");
+    }
+  };
+
+  const stopAudioTabRecording = () => {
+    if (audioTabRecorderRef.current && isAudioTabRecording) {
+      audioTabRecorderRef.current.stop();
+      setIsAudioTabRecording(false);
+    }
+  };
+
+  const handleAudioTabTranscribe = async (audioBlob) => {
+    setIsLoading(true);
+    const tempMessages = [...messages, { role: 'user', content: "🎙️ [Transcribing Audio...]" }];
+    setMessages(tempMessages);
+
+    try {
+      // 1. Transcribe the audio
+      const formData = new FormData();
+      formData.append('audio', audioBlob, 'audio.webm');
+      formData.append('model_id', 'openai/whisper-large-v3');
+
+      const transcribeResponse = await axios.post('http://localhost:3001/api/transcribe', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+      
+      const transcribedText = transcribeResponse.data.text || transcribeResponse.data.transcription || transcribeResponse.data.output_text || JSON.stringify(transcribeResponse.data);
+      
+      // 2. Set the transcribed text as the user's message
+      const userMessage = { role: 'user', content: transcribedText };
+      const newMessagesWithUser = [...messages, userMessage];
+      setMessages(newMessagesWithUser);
+
+      console.log("Transcribed successfully:", transcribedText);
+      console.log("Sending to chat model:", selectedAudioResponseModel);
+
+      // 3. Send the transcribed text to the chat model for an answer
+      const chatResponse = await axios.post('http://localhost:3001/api/chat', {
+        messages: newMessagesWithUser.filter(m => !m.mediaData).map(m => ({ role: m.role, content: m.content })),
+        model_id: selectedAudioResponseModel
+      });
+
+      // 4. Display the assistant's answer
+      const replyContent = chatResponse.data.output_text || chatResponse.data.response || chatResponse.data.message || JSON.stringify(chatResponse.data);
+      setMessages([...newMessagesWithUser, { role: 'assistant', content: replyContent }]);
+      
+    } catch (error) {
+       console.error("Transcription or Chat error:", error);
+       // Ensure we keep the user's transcribed text if it failed during the chat phase
+       setMessages(prev => [...prev.filter(m => m.content !== "🎙️ [Transcribing Audio...]"), { role: 'assistant', content: `**Error:** Failed to process audio or generate response. Check console for details.` }]);
+    } finally {
+       setIsLoading(false);
+    }
+  };
+
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
@@ -105,7 +186,7 @@ function App() {
   const handleModeChange = (mode) => {
       setAppMode(mode);
       if (mode === 'image') setSelectedModel("black-forest-labs/FLUX.1-schnell");
-      else if (mode === 'audio') setSelectedModel(audioModels[0] || "amazon.nova-2-sonic-v1:0");
+      else if (mode === 'audio') setSelectedModel(audioModels[0] || "openai/whisper-large-v3");
       else setSelectedModel(textModels.find(m => m.includes('120b')) || textModels[0]);
   };
 
@@ -216,15 +297,31 @@ function App() {
           <button className={`mode-tab ${appMode === 'audio' ? 'active' : ''}`} onClick={() => handleModeChange('audio')}>Audio</button>
         </div>
         <div className="model-selector">
-          <select 
-            value={selectedModel} 
-            onChange={(e) => setSelectedModel(e.target.value)}
-            className="model-dropdown"
-          >
-            {(appMode === 'image' ? imageModels : appMode === 'audio' ? audioModels : textModels).map(model => (
-              <option key={model} value={model}>{model}</option>
-            ))}
-          </select>
+          {appMode === 'audio' ? (
+             <div style={{ display: 'flex', gap: '10px' }}>
+                <select 
+                   className="model-dropdown" 
+                   value={selectedModel} 
+                   onChange={(e) => setSelectedModel(e.target.value)}
+                   title="Transcription Model"
+                >
+                   {audioModels.map(m => <option key={m} value={m}>{m}</option>)}
+                </select>
+                <select 
+                   className="model-dropdown" 
+                   value={selectedAudioResponseModel} 
+                   onChange={(e) => setSelectedAudioResponseModel(e.target.value)}
+                   title="Response Chat Model"
+                >
+                   {textModels.map(m => <option key={m} value={m}>{m}</option>)}
+                </select>
+             </div>
+          ) : (
+            <select className="model-dropdown" value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)}>
+              {appMode === 'image' && imageModels.map(m => <option key={m} value={m}>{m}</option>)}
+              {appMode === 'text' && textModels.map(m => <option key={m} value={m}>{m}</option>)}
+            </select>
+          )}
         </div>
       </header>
 
@@ -267,35 +364,50 @@ function App() {
 
       <div className="input-container">
         <div className="input-wrapper">
-          <input
-            type="text"
-            className="chat-input"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-               if (e.key === 'Enter') handleSend(e);
-            }}
-            placeholder={appMode === 'image' ? "Describe the image to generate..." : appMode === 'audio' ? "Type text to synthesize..." : "Message ChatAI..."}
-            disabled={isLoading}
-          />
-          <button 
-            type="button" 
-            className={`mic-btn ${isRecording ? 'recording' : ''}`} 
-            onClick={isRecording ? stopRecording : startRecording}
-            title="Dictate with Microphone"
-            disabled={isLoading && !isRecording}
-          >
-            {isRecording ? <Square size={18} /> : <Mic size={18} />}
-          </button>
-          <button 
-            type="button" 
-            className="send-btn" 
-            onClick={(e) => handleSend(e)}
-            disabled={!input.trim() || isLoading}
-            title="Send"
-          >
-            <Send size={18} />
-          </button>
+          {appMode === 'audio' ? (
+             <button 
+                type="button" 
+                className={`record-btn ${isAudioTabRecording ? 'recording' : ''}`}
+                onClick={isAudioTabRecording ? stopAudioTabRecording : startAudioTabRecording}
+                disabled={isLoading}
+                style={{ flex: 1, padding: '12px', borderRadius: '8px', border: 'none', backgroundColor: isAudioTabRecording ? '#ef4444' : 'var(--accent)', color: 'white', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', fontSize: '1rem', fontWeight: 'bold' }}
+             >
+                {isAudioTabRecording ? <Square size={18} /> : <Mic size={18} />}
+                {isAudioTabRecording ? "Stop Recording & Transcribe" : "Click to Record Voice for Transcription"}
+             </button>
+          ) : (
+            <>
+              <input
+                type="text"
+                className="chat-input"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleSend();
+                }}
+                placeholder={appMode === 'image' ? "Describe the image to generate..." : "Message ChatAI..."}
+                disabled={isLoading}
+              />
+              <button 
+                type="button" 
+                className={`mic-btn ${isRecording ? 'recording' : ''}`} 
+                onClick={isRecording ? stopRecording : startRecording}
+                title="Dictate with Microphone"
+                disabled={isLoading && !isRecording}
+              >
+                {isRecording ? <Square size={18} /> : <Mic size={18} />}
+              </button>
+              <button 
+                type="button" 
+                className="send-btn" 
+                onClick={handleSend}
+                disabled={!input.trim() || isLoading}
+                title="Send"
+              >
+                <Send size={18} />
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>

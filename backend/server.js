@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
+const multer = require('multer');
 const axios = require('axios');
 const { HfInference } = require("@huggingface/inference");
 
@@ -8,6 +9,7 @@ dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 3001;
+const upload = multer({ storage: multer.memoryStorage() });
 
 app.use(cors());
 app.use(express.json());
@@ -115,6 +117,32 @@ app.post('/api/generate-audio', async (req, res) => {
     } catch (error) {
         console.error("Audio Gen Error:", error.response ? error.response.data : error.message);
         res.status(500).json({ error: "Failed to generate audio", details: error.response?.data || error.message });
+    }
+});
+
+app.post('/api/transcribe', upload.single('audio'), async (req, res) => {
+    try {
+        const hfApiKey = process.env.HF_API_KEY;
+
+        if (!hfApiKey || hfApiKey === 'your_huggingface_key_here') {
+             return res.status(500).json({ error: "Hugging Face API key is not configured in .env." });
+        }
+        if (!req.file) {
+             return res.status(400).json({ error: "No audio file provided." });
+        }
+
+        const hf = new HfInference(hfApiKey);
+        const audioBlob = new Blob([req.file.buffer], { type: req.file.mimetype || 'audio/webm' });
+        
+        const result = await hf.automaticSpeechRecognition({
+            model: req.body.model_id || 'openai/whisper-large-v3',
+            data: audioBlob
+        });
+
+        res.json({ text: result.text });
+    } catch (error) {
+        console.error("Transcribe Error:", error.message);
+        res.status(500).json({ error: "Failed to transcribe audio", details: error.message });
     }
 });
 
